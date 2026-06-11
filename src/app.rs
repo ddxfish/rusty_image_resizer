@@ -258,11 +258,9 @@ fn folder_row(ui: &mut egui::Ui, label: &str, accent: egui::Color32, path: &mut 
         if ui
             .button(egui::RichText::new(format!("🗁 {label}")).color(accent))
             .clicked()
-        {
-            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+            && let Some(p) = rfd::FileDialog::new().pick_folder() {
                 *path = Some(p);
             }
-        }
         let text = path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -386,11 +384,10 @@ impl eframe::App for App {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
                 }
-                if self.finished && !busy && ui.button("🗁 Open output folder").clicked() {
-                    if let Some(d) = &self.dst {
+                if self.finished && !busy && ui.button("🗁 Open output folder").clicked()
+                    && let Some(d) = &self.dst {
                         let _ = open::that_detached(d);
                     }
-                }
                 if busy {
                     let frac = if self.total > 0 {
                         self.done as f32 / self.total as f32

@@ -310,6 +310,34 @@ mod tests {
     }
 
     #[test]
+    fn unicode_filenames_roundtrip_on_disk() {
+        let root = std::env::temp_dir().join(format!("rir_uni_{}", std::process::id()));
+        let src = root.join("in");
+        let dst = root.join("out");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&src).unwrap();
+        DynamicImage::new_rgb8(64, 64).save(src.join("påté 日本 photo.jpg")).unwrap();
+
+        let settings = Settings {
+            src: src.clone(),
+            dst: dst.clone(),
+            recursive: false,
+            collapse: true,
+            rename_word: None,
+            max_w: None,
+            max_h: None,
+            format: OutFormat::Keep,
+            jpeg_quality: 85,
+            webp_quality: 85,
+        };
+        let (tx, _rx) = channel();
+        run(settings, tx, Arc::new(AtomicBool::new(false)));
+
+        assert!(dst.join("påté 日本 photo.jpg").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn scan_respects_recursive_flag_and_extensions() {
         let root = std::env::temp_dir().join(format!("rir_scan_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);

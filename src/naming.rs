@@ -147,6 +147,44 @@ mod tests {
     }
 
     #[test]
+    fn unicode_and_spaces_survive() {
+        let files = vec![p("/s/påté photo.jpg"), p("/s/日本 旅行.PNG")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: true, out_ext: None },
+        );
+        assert_eq!(outs, vec![p("/o/påté photo.jpg"), p("/o/日本 旅行.png")]);
+    }
+
+    #[test]
+    fn same_stem_different_ext_collides_when_converting() {
+        // a.jpg + a.png both become a.jpg when forcing JPEG — must not overwrite
+        let files = vec![p("/s/a.jpg"), p("/s/a.png")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: true, out_ext: Some("jpg") },
+        );
+        assert_eq!(outs, vec![p("/o/a.jpg"), p("/o/a_2.jpg")]);
+    }
+
+    #[test]
+    fn paths_built_with_native_separators() {
+        // expectations built via join() so this test is separator-agnostic
+        let files = vec![p("/s").join("sub").join("img.jpg")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: false, out_ext: None },
+        );
+        assert_eq!(outs, vec![p("/o").join("sub").join("img.jpg")]);
+    }
+
+    #[test]
     fn clean_word_trims_separators() {
         assert_eq!(clean_word("tcysf_sailing_"), "tcysf_sailing");
         assert_eq!(clean_word("  boat-- "), "boat");
