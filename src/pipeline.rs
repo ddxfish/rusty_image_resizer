@@ -35,13 +35,23 @@ pub struct Settings {
     pub webp_quality: u8,
 }
 
+pub struct Stats {
+    pub in_dims: (u32, u32),
+    pub out_dims: (u32, u32),
+    pub in_bytes: u64,
+    pub out_bytes: u64,
+}
+
+pub struct FileReport {
+    pub src: PathBuf,
+    pub out: PathBuf,
+    pub result: Result<Stats, String>,
+}
+
 pub enum Msg {
     Total(usize),
-    Done {
-        src: PathBuf,
-        result: Result<(), String>,
-    },
-    Finished,
+    Done(FileReport),
+    Finished { elapsed: std::time::Duration },
 }
 
 const EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
@@ -83,22 +93,26 @@ pub fn run(settings: Settings, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     );
 
     let _ = tx.send(Msg::Total(files.len()));
+    let started = std::time::Instant::now();
 
     files.par_iter().zip(outs.par_iter()).for_each(|(src, dst)| {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
         let result = process_one(src, dst, &settings);
-        let _ = tx.send(Msg::Done {
+        let _ = tx.send(Msg::Done(FileReport {
             src: src.clone(),
+            out: dst.clone(),
             result,
-        });
+        }));
     });
 
-    let _ = tx.send(Msg::Finished);
+    let _ = tx.send(Msg::Finished {
+        elapsed: started.elapsed(),
+    });
 }
 
-fn process_one(src: &Path, dst: &Path, s: &Settings) -> Result<(), String> {
+fn process_one(src: &Path, dst: &Path, s: &Settings) -> Result<Stats, String> {
     let err = |e: &dyn std::fmt::Display| format!("{e}");
 
     let reader = ImageReader::open(src)
@@ -112,6 +126,7 @@ fn process_one(src: &Path, dst: &Path, s: &Settings) -> Result<(), String> {
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
+    let in_dims = (img.width(), img.height());
 
     if let Some((nw, nh)) = target_dims(img.width(), img.height(), s.max_w, s.max_h) {
         let mut resized = DynamicImage::new(nw, nh, img.color());
@@ -133,7 +148,14 @@ fn process_one(src: &Path, dst: &Path, s: &Settings) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| err(&e))?;
     }
-    encode(img, dst, s, icc)
+    let out_dims = (img.width(), img.height());
+    encode(img, dst, s, icc)?;
+    Ok(Stats {
+        in_dims,
+        out_dims,
+        in_bytes: fs::metadata(src).map(|m| m.len()).unwrap_or(0),
+        out_bytes: fs::metadata(dst).map(|m| m.len()).unwrap_or(0),
+    })
 }
 
 /// Fit (w, h) inside the optional max box, aspect preserved. None = no resize
@@ -240,10 +262,18 @@ mod tests {
 
         let msgs: Vec<_> = rx.iter().collect();
         let errs: Vec<_> = msgs.iter().filter_map(|m| match m {
-            Msg::Done { src, result: Err(e) } => Some(format!("{}: {e}", src.display())),
+            Msg::Done(FileReport { src, result: Err(e), .. }) => {
+                Some(format!("{}: {e}", src.display()))
+            }
             _ => None,
         }).collect();
         assert!(errs.is_empty(), "failures: {errs:?}");
+        // stats carried through: big.jpg shrank in dimensions
+        let shrunk = msgs.iter().any(|m| matches!(m,
+            Msg::Done(FileReport { result: Ok(st), .. })
+                if st.in_dims == (4000, 2000) && st.out_dims == (1920, 960) && st.out_bytes > 0
+        ));
+        assert!(shrunk, "expected big.jpg stats 4000x2000 -> 1920x960");
 
         // sorted order: big.jpg, small.png, sub/nested.png
         let i1 = image::open(dst.join("sail_001.jpg")).unwrap();

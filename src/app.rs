@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -7,13 +8,29 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::naming;
-use crate::pipeline::{self, Msg, OutFormat, Settings};
+use crate::pipeline::{self, FileReport, Msg, OutFormat, Settings};
 
 const INPUT_ACCENT: egui::Color32 = egui::Color32::from_rgb(110, 175, 255);
 const PROCESS_ACCENT: egui::Color32 = egui::Color32::from_rgb(247, 130, 70); // rust orange
 const OUTPUT_ACCENT: egui::Color32 = egui::Color32::from_rgb(140, 210, 130);
 const GO_GREEN: egui::Color32 = egui::Color32::from_rgb(56, 142, 60);
 const STOP_RED: egui::Color32 = egui::Color32::from_rgb(140, 50, 50);
+const TERM_BG: egui::Color32 = egui::Color32::from_gray(10);
+const TERM_OK: egui::Color32 = egui::Color32::from_rgb(120, 180, 110);
+const TERM_ERR: egui::Color32 = egui::Color32::from_rgb(230, 110, 110);
+
+const FEED_CAP: usize = 5000;
+
+enum LineKind {
+    Ok,
+    Err,
+    Info,
+}
+
+struct FeedLine {
+    kind: LineKind,
+    text: String,
+}
 
 pub struct App {
     src: Option<PathBuf>,
@@ -34,8 +51,11 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     total: usize,
     done: usize,
-    errors: Vec<(PathBuf, String)>,
-    summary: Option<String>,
+    failed: usize,
+    bytes_in: u64,
+    bytes_out: u64,
+    finished: bool,
+    feed: VecDeque<FeedLine>,
 }
 
 impl Default for App {
@@ -58,9 +78,20 @@ impl Default for App {
             cancel: Arc::new(AtomicBool::new(false)),
             total: 0,
             done: 0,
-            errors: Vec::new(),
-            summary: None,
+            failed: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            finished: false,
+            feed: VecDeque::new(),
         }
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b >= 1_048_576 {
+        format!("{:.1} MB", b as f64 / 1_048_576.0)
+    } else {
+        format!("{} KB", b / 1024)
     }
 }
 
@@ -74,6 +105,13 @@ impl App {
             (Some(s), Some(d)) => d.starts_with(s),
             _ => false,
         }
+    }
+
+    fn push_line(&mut self, kind: LineKind, text: String) {
+        if self.feed.len() >= FEED_CAP {
+            self.feed.pop_front();
+        }
+        self.feed.push_back(FeedLine { kind, text });
     }
 
     fn start(&mut self) {
@@ -95,40 +133,101 @@ impl App {
         self.rx = Some(rx);
         self.total = 0;
         self.done = 0;
-        self.errors.clear();
-        self.summary = None;
+        self.failed = 0;
+        self.bytes_in = 0;
+        self.bytes_out = 0;
+        self.finished = false;
+        self.feed.clear();
+        self.push_line(
+            LineKind::Info,
+            format!("Scanning {} …", settings.src.display()),
+        );
         std::thread::spawn(move || pipeline::run(settings, tx, cancel));
+    }
+
+    fn report_line(&mut self, r: FileReport) {
+        self.done += 1;
+        match r.result {
+            Ok(st) => {
+                self.bytes_in += st.in_bytes;
+                self.bytes_out += st.out_bytes;
+                let sname = r.src.file_name().unwrap_or_default().to_string_lossy();
+                let oname = r.out.file_name().unwrap_or_default().to_string_lossy();
+                let name = if sname == oname {
+                    sname.into_owned()
+                } else {
+                    format!("{sname} → {oname}")
+                };
+                let dims = if st.in_dims == st.out_dims {
+                    format!("{}×{}", st.in_dims.0, st.in_dims.1)
+                } else {
+                    format!(
+                        "{}×{} → {}×{}",
+                        st.in_dims.0, st.in_dims.1, st.out_dims.0, st.out_dims.1
+                    )
+                };
+                self.push_line(
+                    LineKind::Ok,
+                    format!(
+                        "✓ {name}   {dims}   {} → {}",
+                        fmt_bytes(st.in_bytes),
+                        fmt_bytes(st.out_bytes)
+                    ),
+                );
+            }
+            Err(e) => {
+                self.failed += 1;
+                self.push_line(LineKind::Err, format!("✗ {} — {e}", r.src.display()));
+            }
+        }
+    }
+
+    fn finish_summary(&mut self, elapsed: Duration) {
+        self.finished = true;
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        let mut s = if cancelled {
+            format!("Cancelled — {} of {} processed", self.done, self.total)
+        } else {
+            format!("Done — {} ok, {} failed", self.done - self.failed, self.failed)
+        };
+        if self.bytes_in > 0 {
+            let diff = self.bytes_out as i64 - self.bytes_in as i64;
+            let pct = diff * 100 / self.bytes_in as i64;
+            s += &format!(
+                " · {} → {} ({}{}%)",
+                fmt_bytes(self.bytes_in),
+                fmt_bytes(self.bytes_out),
+                if pct > 0 { "+" } else { "" },
+                pct
+            );
+        }
+        s += &format!(" · {:.1}s", elapsed.as_secs_f64());
+        let kind = if self.failed > 0 || cancelled {
+            LineKind::Err
+        } else {
+            LineKind::Info
+        };
+        self.push_line(kind, format!("── {s} ──"));
     }
 
     fn drain_messages(&mut self) {
         let Some(rx) = &self.rx else { return };
-        let mut finished = false;
+        let mut msgs = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Msg::Total(n) => self.total = n,
-                Msg::Done { src, result } => {
-                    self.done += 1;
-                    if let Err(e) = result {
-                        self.errors.push((src, e));
-                    }
-                }
-                Msg::Finished => finished = true,
-            }
+            msgs.push(msg);
         }
-        if finished {
-            self.rx = None;
-            let cancelled = self.cancel.load(Ordering::Relaxed);
-            self.summary = Some(if cancelled {
-                format!("Cancelled — {} of {} processed", self.done, self.total)
-            } else if self.errors.is_empty() {
-                format!("Done — {} images processed", self.done)
-            } else {
-                format!(
-                    "Done — {} processed, {} failed",
-                    self.done - self.errors.len(),
-                    self.errors.len()
-                )
-            });
+        for msg in msgs {
+            match msg {
+                Msg::Total(n) => {
+                    self.total = n;
+                    self.push_line(LineKind::Info, format!("{n} images found"));
+                }
+                Msg::Done(r) => self.report_line(r),
+                Msg::Finished { elapsed } => {
+                    self.rx = None;
+                    self.finish_summary(elapsed);
+                }
+            }
         }
     }
 
@@ -154,12 +253,7 @@ fn section(ui: &mut egui::Ui, title: &str, accent: egui::Color32, add: impl FnOn
     ui.add_space(8.0);
 }
 
-fn folder_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    accent: egui::Color32,
-    path: &mut Option<PathBuf>,
-) {
+fn folder_row(ui: &mut egui::Ui, label: &str, accent: egui::Color32, path: &mut Option<PathBuf>) {
     ui.horizontal(|ui| {
         if ui
             .button(egui::RichText::new(format!("🗁 {label}")).color(accent))
@@ -188,9 +282,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(
-                    egui::RichText::new("Rusty Image Resizer").color(PROCESS_ACCENT),
-                );
+                ui.heading(egui::RichText::new("Rusty Image Resizer").color(PROCESS_ACCENT));
                 ui.weak("batch resize without the bloat");
             });
             ui.add_space(10.0);
@@ -228,14 +320,12 @@ impl eframe::App for App {
                     });
                     if matches!(self.format, OutFormat::Jpeg | OutFormat::Keep) {
                         ui.add(
-                            egui::Slider::new(&mut self.jpeg_quality, 1..=100)
-                                .text("JPEG quality"),
+                            egui::Slider::new(&mut self.jpeg_quality, 1..=100).text("JPEG quality"),
                         );
                     }
                     if self.format == OutFormat::WebP {
                         ui.add(
-                            egui::Slider::new(&mut self.webp_quality, 1..=100)
-                                .text("WebP quality"),
+                            egui::Slider::new(&mut self.webp_quality, 1..=100).text("WebP quality"),
                         );
                     }
                     ui.weak("Metadata stripped · orientation & color profile preserved");
@@ -296,51 +386,55 @@ impl eframe::App for App {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
                 }
-            });
-
-            if busy {
-                ui.add_space(6.0);
-                let frac = if self.total > 0 {
-                    self.done as f32 / self.total as f32
-                } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .fill(PROCESS_ACCENT)
-                        .text(format!("{} / {}", self.done, self.total)),
-                );
-            }
-
-            if let Some(s) = &self.summary {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let color = if self.errors.is_empty() {
-                        OUTPUT_ACCENT
+                if self.finished && !busy && ui.button("🗁 Open output folder").clicked() {
+                    if let Some(d) = &self.dst {
+                        let _ = open::that_detached(d);
+                    }
+                }
+                if busy {
+                    let frac = if self.total > 0 {
+                        self.done as f32 / self.total as f32
                     } else {
-                        egui::Color32::LIGHT_YELLOW
+                        0.0
                     };
-                    ui.label(egui::RichText::new(s).color(color).strong());
-                    if ui.button("🗁 Open output folder").clicked() {
-                        if let Some(d) = &self.dst {
-                            let _ = open::that_detached(d);
-                        }
-                    }
-                });
-            }
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(PROCESS_ACCENT)
+                            .text(format!("{} / {}", self.done, self.total)),
+                    );
+                }
+            });
+            ui.add_space(8.0);
 
-            if !self.errors.is_empty() {
-                ui.add_space(6.0);
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    format!("{} failed:", self.errors.len()),
-                );
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
-                    for (path, e) in &self.errors {
-                        ui.label(format!("{} — {}", path.display(), e));
+            // --- terminal feed: fills all remaining space ---
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+            egui::Frame::new()
+                .fill(TERM_BG)
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    if self.feed.is_empty() {
+                        ui.weak("Ready — pick folders and press Start.");
+                        return;
                     }
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_h, self.feed.len(), |ui, range| {
+                            for i in range {
+                                let line = &self.feed[i];
+                                let color = match line.kind {
+                                    LineKind::Ok => TERM_OK,
+                                    LineKind::Err => TERM_ERR,
+                                    LineKind::Info => ui.visuals().weak_text_color(),
+                                };
+                                ui.label(
+                                    egui::RichText::new(&line.text).monospace().color(color),
+                                );
+                            }
+                        });
                 });
-            }
         });
     }
 }
