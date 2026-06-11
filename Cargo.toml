@@ -1,0 +1,13 @@
+[package]
+name = "rusty_image_resizer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.34.3"
+fast_image_resize = { version = "6.0.0", features = ["image"] }
+image = "0.25.10"
+rayon = "1.12.0"
+rfd = "0.17.2"
+walkdir = "2.5.0"
+webp = "0.3.1"
