@@ -6,7 +6,14 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::naming;
 use crate::pipeline::{self, Msg, OutFormat, Settings};
+
+const INPUT_ACCENT: egui::Color32 = egui::Color32::from_rgb(110, 175, 255);
+const PROCESS_ACCENT: egui::Color32 = egui::Color32::from_rgb(247, 130, 70); // rust orange
+const OUTPUT_ACCENT: egui::Color32 = egui::Color32::from_rgb(140, 210, 130);
+const GO_GREEN: egui::Color32 = egui::Color32::from_rgb(56, 142, 60);
+const STOP_RED: egui::Color32 = egui::Color32::from_rgb(140, 50, 50);
 
 pub struct App {
     src: Option<PathBuf>,
@@ -75,12 +82,7 @@ impl App {
             dst: self.dst.clone().unwrap(),
             recursive: self.recursive,
             collapse: !self.recursive || !self.keep_structure,
-            rename_word: if self.rename {
-                let w = self.rename_word.trim();
-                Some(if w.is_empty() { "image" } else { w }.to_string())
-            } else {
-                None
-            },
+            rename_word: self.rename.then(|| naming::clean_word(&self.rename_word)),
             max_w: self.limit_w.then_some(self.max_w),
             max_h: self.limit_h.then_some(self.max_h),
             format: self.format,
@@ -129,6 +131,50 @@ impl App {
             });
         }
     }
+
+    fn out_ext_label(&self) -> &'static str {
+        match self.format {
+            OutFormat::Keep | OutFormat::Jpeg => "jpg",
+            OutFormat::Png => "png",
+            OutFormat::WebP => "webp",
+        }
+    }
+}
+
+fn section(ui: &mut egui::Ui, title: &str, accent: egui::Color32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(title).color(accent).strong().size(13.0));
+            ui.add_space(6.0);
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
+fn folder_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    accent: egui::Color32,
+    path: &mut Option<PathBuf>,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .button(egui::RichText::new(format!("🗁 {label}")).color(accent))
+            .clicked()
+        {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                *path = Some(p);
+            }
+        }
+        let text = path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "— not set —".into());
+        ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
+    });
 }
 
 impl eframe::App for App {
@@ -141,146 +187,146 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            ui.heading("Rusty Image Resizer");
-            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.heading(
+                    egui::RichText::new("Rusty Image Resizer").color(PROCESS_ACCENT),
+                );
+                ui.weak("batch resize without the bloat");
+            });
+            ui.add_space(10.0);
 
             let busy = self.running();
 
             ui.add_enabled_ui(!busy, |ui| {
-                // --- folders ---
-                ui.horizontal(|ui| {
-                    if ui.button("Source folder…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.src = Some(p);
-                        }
-                    }
-                    ui.label(
-                        self.src
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "—".into()),
-                    );
+                section(ui, "INPUT", INPUT_ACCENT, |ui| {
+                    folder_row(ui, "Source folder…", INPUT_ACCENT, &mut self.src);
+                    ui.checkbox(&mut self.recursive, "Include subfolders");
                 });
-                ui.checkbox(&mut self.recursive, "Include subfolders");
 
-                ui.horizontal(|ui| {
-                    if ui.button("Output folder…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.dst = Some(p);
-                        }
-                    }
-                    ui.label(
-                        self.dst
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                });
-                if self.recursive {
-                    ui.checkbox(&mut self.keep_structure, "Keep folder structure");
-                }
-                if self.dst_inside_src() {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        "Output folder is inside the source folder — pick another.",
-                    );
-                }
-
-                ui.separator();
-
-                // --- naming ---
-                ui.label("Naming");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.rename, false, "Keep original names");
-                    ui.radio_value(&mut self.rename, true, "Rename:");
-                    if self.rename {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_word)
-                                .hint_text("sailing")
-                                .desired_width(120.0),
+                section(ui, "PROCESSING", PROCESS_ACCENT, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.limit_w, "Max width");
+                        ui.add_enabled(
+                            self.limit_w,
+                            egui::DragValue::new(&mut self.max_w).range(16..=20000),
                         );
-                        let w = self.rename_word.trim();
-                        ui.weak(format!(
-                            "→ {}_001.jpg",
-                            if w.is_empty() { "image" } else { w }
-                        ));
+                        ui.add_space(16.0);
+                        ui.checkbox(&mut self.limit_h, "Max height");
+                        ui.add_enabled(
+                            self.limit_h,
+                            egui::DragValue::new(&mut self.max_h).range(16..=20000),
+                        );
+                        ui.weak("(never upscaled)");
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Format:");
+                        ui.radio_value(&mut self.format, OutFormat::Keep, "Keep original");
+                        ui.radio_value(&mut self.format, OutFormat::Jpeg, "JPEG");
+                        ui.radio_value(&mut self.format, OutFormat::Png, "PNG");
+                        ui.radio_value(&mut self.format, OutFormat::WebP, "WebP");
+                    });
+                    if matches!(self.format, OutFormat::Jpeg | OutFormat::Keep) {
+                        ui.add(
+                            egui::Slider::new(&mut self.jpeg_quality, 1..=100)
+                                .text("JPEG quality"),
+                        );
+                    }
+                    if self.format == OutFormat::WebP {
+                        ui.add(
+                            egui::Slider::new(&mut self.webp_quality, 1..=100)
+                                .text("WebP quality"),
+                        );
+                    }
+                    ui.weak("Metadata stripped · orientation & color profile preserved");
+                });
+
+                section(ui, "OUTPUT", OUTPUT_ACCENT, |ui| {
+                    folder_row(ui, "Output folder…", OUTPUT_ACCENT, &mut self.dst);
+                    if self.recursive {
+                        ui.checkbox(&mut self.keep_structure, "Keep folder structure");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.rename, false, "Keep original names");
+                        ui.radio_value(&mut self.rename, true, "Rename:");
+                        if self.rename {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.rename_word)
+                                    .hint_text("sailing")
+                                    .desired_width(110.0),
+                            );
+                            ui.weak(format!(
+                                "→ {}_001.{}",
+                                naming::clean_word(&self.rename_word),
+                                self.out_ext_label()
+                            ));
+                        }
+                    });
+                    if self.dst_inside_src() {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_RED,
+                            "⚠ Output folder is inside the source folder — pick another.",
+                        );
                     }
                 });
-
-                ui.separator();
-
-                // --- resize ---
-                ui.label("Resize (images are never upscaled)");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.limit_w, "Max width");
-                    ui.add_enabled(
-                        self.limit_w,
-                        egui::DragValue::new(&mut self.max_w).range(16..=20000),
-                    );
-                    ui.add_space(16.0);
-                    ui.checkbox(&mut self.limit_h, "Max height");
-                    ui.add_enabled(
-                        self.limit_h,
-                        egui::DragValue::new(&mut self.max_h).range(16..=20000),
-                    );
-                });
-
-                ui.separator();
-
-                // --- format ---
-                ui.label("Output format");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.format, OutFormat::Keep, "Keep original");
-                    ui.radio_value(&mut self.format, OutFormat::Jpeg, "JPEG");
-                    ui.radio_value(&mut self.format, OutFormat::Png, "PNG");
-                    ui.radio_value(&mut self.format, OutFormat::WebP, "WebP");
-                });
-                if matches!(self.format, OutFormat::Jpeg | OutFormat::Keep) {
-                    ui.add(
-                        egui::Slider::new(&mut self.jpeg_quality, 1..=100).text("JPEG quality"),
-                    );
-                }
-                if self.format == OutFormat::WebP {
-                    ui.add(
-                        egui::Slider::new(&mut self.webp_quality, 1..=100).text("WebP quality"),
-                    );
-                }
-                ui.weak("Metadata is stripped; orientation and color profile are preserved.");
             });
 
-            ui.separator();
-
-            // --- run ---
+            // --- run controls ---
             ui.horizontal(|ui| {
-                let ready = self.src.is_some()
-                    && self.dst.is_some()
-                    && !self.dst_inside_src()
-                    && !busy;
-                if ui
-                    .add_enabled(ready, egui::Button::new("Start"))
-                    .clicked()
-                {
+                let ready =
+                    self.src.is_some() && self.dst.is_some() && !self.dst_inside_src() && !busy;
+                let start = egui::Button::new(
+                    egui::RichText::new("▶  Start")
+                        .size(15.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(GO_GREEN)
+                .min_size(egui::vec2(120.0, 32.0));
+                if ui.add_enabled(ready, start).clicked() {
                     self.start();
                 }
-                if busy && ui.button("Cancel").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
+                if busy {
+                    let cancel = egui::Button::new(
+                        egui::RichText::new("✖  Cancel").color(egui::Color32::WHITE),
+                    )
+                    .fill(STOP_RED)
+                    .min_size(egui::vec2(100.0, 32.0));
+                    if ui.add(cancel).clicked() {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
             });
 
-            if busy || self.summary.is_some() {
+            if busy {
                 ui.add_space(6.0);
                 let frac = if self.total > 0 {
                     self.done as f32 / self.total as f32
                 } else {
                     0.0
                 };
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "{} / {}",
-                    self.done, self.total
-                )));
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(PROCESS_ACCENT)
+                        .text(format!("{} / {}", self.done, self.total)),
+                );
             }
+
             if let Some(s) = &self.summary {
-                ui.label(s.clone());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let color = if self.errors.is_empty() {
+                        OUTPUT_ACCENT
+                    } else {
+                        egui::Color32::LIGHT_YELLOW
+                    };
+                    ui.label(egui::RichText::new(s).color(color).strong());
+                    if ui.button("🗁 Open output folder").clicked() {
+                        if let Some(d) = &self.dst {
+                            let _ = open::that_detached(d);
+                        }
+                    }
+                });
             }
 
             if !self.errors.is_empty() {

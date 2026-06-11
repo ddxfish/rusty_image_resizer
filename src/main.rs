@@ -9,8 +9,8 @@ use eframe::egui;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 700.0])
-            .with_min_inner_size([480.0, 580.0]),
+            .with_inner_size([580.0, 600.0])
+            .with_min_inner_size([500.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(

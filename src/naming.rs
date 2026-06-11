@@ -1,6 +1,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Clean a user-typed rename word: trim whitespace and trailing separators
+/// (the numbering adds its own `_`). Empty input falls back to "image".
+pub fn clean_word(word: &str) -> String {
+    let w = word.trim().trim_end_matches(['_', '-', '.', ' ']);
+    if w.is_empty() {
+        "image".into()
+    } else {
+        w.into()
+    }
+}
+
 pub struct NamingOpts<'a> {
     /// Some(word) => rename to word_001.ext; None => keep original stems
     pub rename_word: Option<&'a str>,
@@ -57,4 +68,90 @@ pub fn plan_outputs(
             candidate
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn rename_numbering_pads_to_three() {
+        let files = vec![p("/s/b.jpg"), p("/s/a.png")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: Some("sail"), collapse: true, out_ext: Some("jpg") },
+        );
+        assert_eq!(outs, vec![p("/o/sail_001.jpg"), p("/o/sail_002.jpg")]);
+    }
+
+    #[test]
+    fn padding_widens_for_big_batches() {
+        let files: Vec<_> = (0..1000).map(|i| p(&format!("/s/f{i:04}.jpg"))).collect();
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: Some("x"), collapse: true, out_ext: Some("jpg") },
+        );
+        assert_eq!(outs[0], p("/o/x_0001.jpg"));
+        assert_eq!(outs[999], p("/o/x_1000.jpg"));
+    }
+
+    #[test]
+    fn collapse_collisions_get_suffixes() {
+        let files = vec![p("/s/a/img.jpg"), p("/s/b/img.jpg"), p("/s/c/img.jpg")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: true, out_ext: None },
+        );
+        assert_eq!(outs, vec![p("/o/img.jpg"), p("/o/img_2.jpg"), p("/o/img_3.jpg")]);
+    }
+
+    #[test]
+    fn structure_preserved_when_not_collapsed() {
+        let files = vec![p("/s/a/deep/img.jpg"), p("/s/top.png")];
+        let outs = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: false, out_ext: None },
+        );
+        assert_eq!(outs, vec![p("/o/a/deep/img.jpg"), p("/o/top.png")]);
+    }
+
+    #[test]
+    fn extension_forced_or_kept_lowercase() {
+        let files = vec![p("/s/PHOTO.JPG")];
+        let kept = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: true, out_ext: None },
+        );
+        assert_eq!(kept, vec![p("/o/PHOTO.jpg")]);
+        let forced = plan_outputs(
+            &files,
+            Path::new("/s"),
+            Path::new("/o"),
+            &NamingOpts { rename_word: None, collapse: true, out_ext: Some("webp") },
+        );
+        assert_eq!(forced, vec![p("/o/PHOTO.webp")]);
+    }
+
+    #[test]
+    fn clean_word_trims_separators() {
+        assert_eq!(clean_word("tcysf_sailing_"), "tcysf_sailing");
+        assert_eq!(clean_word("  boat-- "), "boat");
+        assert_eq!(clean_word("dots..."), "dots");
+        assert_eq!(clean_word(""), "image");
+        assert_eq!(clean_word("_"), "image");
+    }
 }

@@ -255,4 +255,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn target_dims_fit_and_never_upscale() {
+        assert_eq!(target_dims(4000, 2000, Some(1920), None), Some((1920, 960)));
+        assert_eq!(target_dims(100, 50, Some(1920), None), None);
+        assert_eq!(target_dims(1920, 1080, Some(1920), Some(1080)), None);
+        assert_eq!(target_dims(4000, 4000, Some(1920), Some(1080)), Some((1080, 1080)));
+        assert_eq!(target_dims(2000, 1000, None, None), None);
+        // extreme aspect: height must clamp to 1, never 0
+        assert_eq!(target_dims(10000, 2, Some(100), None), Some((100, 1)));
+    }
+
+    #[test]
+    fn flatten_alpha_composites_onto_white() {
+        let mut rgba = image::RgbaImage::new(3, 1);
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 255])); // opaque red
+        rgba.put_pixel(1, 0, image::Rgba([255, 0, 0, 0])); // fully transparent
+        rgba.put_pixel(2, 0, image::Rgba([0, 0, 0, 128])); // half black
+        let rgb = flatten_alpha(DynamicImage::ImageRgba8(rgba)).to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(rgb.get_pixel(1, 0).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(2, 0).0, [127, 127, 127]);
+    }
+
+    #[test]
+    fn scan_respects_recursive_flag_and_extensions() {
+        let root = std::env::temp_dir().join(format!("rir_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.jpg"), b"x").unwrap();
+        fs::write(root.join("notes.txt"), b"x").unwrap();
+        fs::write(root.join("sub/b.PNG"), b"x").unwrap();
+
+        assert_eq!(scan(&root, false).len(), 1, "non-recursive: top level only");
+        let all = scan(&root, true);
+        assert_eq!(all.len(), 2, "recursive finds nested, skips .txt");
+        // sorted: a.jpg before sub/b.PNG
+        assert!(all[0].ends_with("a.jpg"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
